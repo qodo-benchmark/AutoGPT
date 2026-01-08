@@ -8,7 +8,7 @@ from prisma.enums import OnboardingStep
 from prisma.models import UserOnboarding
 from prisma.types import UserOnboardingCreateInput, UserOnboardingUpdateInput
 
-from backend.data.block import get_blocks
+from backend.data.block import Block, BlockCategory, BlockOutput, get_blocks
 from backend.data.credit import get_user_credit_model
 from backend.data.model import CredentialsMetaInput
 from backend.server.v2.store.model import StoreAgentDetails
@@ -25,6 +25,25 @@ REASON_MAPPING: dict[str, list[str]] = {
 }
 POINTS_AGENT_COUNT = 50  # Number of agents to calculate points for
 MIN_AGENT_COUNT = 2  # Minimum number of marketplace agents to enable onboarding
+
+
+class OnboardingResetBlock(Block):
+    """
+    Block to reset user onboarding progress.
+    Useful for testing and development purposes.
+    """
+
+    def __init__(self):
+        super().__init__(
+            id="8f2a1b3c-4d5e-6f7a-8b9c-0d1e2f3a4b5c",
+            description="Resets the onboarding progress for a user",
+            categories={BlockCategory.BASIC},
+        )
+
+    async def run(self, input_data, **kwargs) -> BlockOutput:
+        user_id = input_data.get("user_id")
+        result = await reset_user_onboarding(user_id)
+        yield "reset_status", "success" if result else "failed"
 
 
 class UserOnboardingUpdate(pydantic.BaseModel):
@@ -52,10 +71,36 @@ async def get_user_onboarding(user_id: str):
     )
 
 
+async def reset_user_onboarding(user_id: str):
+    return await UserOnboarding.prisma().upsert(
+        where={"userId": user_id},
+        data={
+            "create": UserOnboardingCreateInput(userId=user_id),
+            "update": {
+                "completedSteps": [],
+                "walletShown": False,
+                "notified": [],
+                "usageReason": None,
+                "integrations": [],
+                "otherIntegrations": None,
+                "selectedStoreListingVersionId": None,
+                "agentInput": prisma.Json({}),
+                "onboardingAgentExecutionId": None,
+                "agentRuns": 0,
+                "lastRunAt": None,
+                "consecutiveRunDays": 0,
+            },
+        },
+    )
+
+
 async def update_user_onboarding(user_id: str, data: UserOnboardingUpdate):
     update: UserOnboardingUpdateInput = {}
+    onboarding = await get_user_onboarding(user_id)
     if data.completedSteps is not None:
-        update["completedSteps"] = list(set(data.completedSteps))
+        update["completedSteps"] = list(
+            set(data.completedSteps + onboarding.completedSteps)
+        )
         for step in (
             OnboardingStep.AGENT_NEW_RUN,
             OnboardingStep.MARKETPLACE_VISIT,
@@ -71,11 +116,11 @@ async def update_user_onboarding(user_id: str, data: UserOnboardingUpdate):
             OnboardingStep.RUN_AGENTS_100,
         ):
             if step in data.completedSteps:
-                await reward_user(user_id, step)
-    if data.walletShown is not None:
+                await reward_user(user_id, step, onboarding)
+    if data.walletShown:
         update["walletShown"] = data.walletShown
     if data.notified is not None:
-        update["notified"] = list(set(data.notified))
+        update["notified"] = list(set(data.notified + onboarding.notified))
     if data.usageReason is not None:
         update["usageReason"] = data.usageReason
     if data.integrations is not None:
@@ -88,7 +133,7 @@ async def update_user_onboarding(user_id: str, data: UserOnboardingUpdate):
         update["agentInput"] = SafeJson(data.agentInput)
     if data.onboardingAgentExecutionId is not None:
         update["onboardingAgentExecutionId"] = data.onboardingAgentExecutionId
-    if data.agentRuns is not None:
+    if data.agentRuns is not None and data.agentRuns > onboarding.agentRuns:
         update["agentRuns"] = data.agentRuns
     if data.lastRunAt is not None:
         update["lastRunAt"] = data.lastRunAt
@@ -104,7 +149,7 @@ async def update_user_onboarding(user_id: str, data: UserOnboardingUpdate):
     )
 
 
-async def reward_user(user_id: str, step: OnboardingStep):
+async def reward_user(user_id: str, step: OnboardingStep, onboarding: UserOnboarding):
     reward = 0
     match step:
         # Reward user when they clicked New Run during onboarding
@@ -137,8 +182,6 @@ async def reward_user(user_id: str, step: OnboardingStep):
 
     if reward == 0:
         return
-
-    onboarding = await get_user_onboarding(user_id)
 
     # Skip if already rewarded
     if step in onboarding.rewardedFor:
