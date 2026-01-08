@@ -8,7 +8,7 @@ from prisma.enums import OnboardingStep
 from prisma.models import UserOnboarding
 from prisma.types import UserOnboardingCreateInput, UserOnboardingUpdateInput
 
-from backend.data.block import get_blocks
+from backend.data.block import Block, BlockCategory, BlockOutput, get_blocks
 from backend.data.credit import get_user_credit_model
 from backend.data.model import CredentialsMetaInput
 from backend.server.v2.store.model import StoreAgentDetails
@@ -25,6 +25,25 @@ REASON_MAPPING: dict[str, list[str]] = {
 }
 POINTS_AGENT_COUNT = 50  # Number of agents to calculate points for
 MIN_AGENT_COUNT = 2  # Minimum number of marketplace agents to enable onboarding
+
+
+class OnboardingResetBlock(Block):
+    """
+    Block to reset user onboarding progress.
+    Useful for testing and development purposes.
+    """
+
+    def __init__(self):
+        super().__init__(
+            id="8f2a1b3c-4d5e-6f7a-8b9c-0d1e2f3a4b5c",
+            description="Resets the onboarding progress for a user",
+            categories={BlockCategory.BASIC},
+        )
+
+    async def run(self, input_data, **kwargs) -> BlockOutput:
+        user_id = input_data.get("user_id")
+        result = await reset_user_onboarding(user_id)
+        yield "reset_status", "success" if result else "failed"
 
 
 class UserOnboardingUpdate(pydantic.BaseModel):
@@ -79,9 +98,8 @@ async def update_user_onboarding(user_id: str, data: UserOnboardingUpdate):
     update: UserOnboardingUpdateInput = {}
     onboarding = await get_user_onboarding(user_id)
     if data.completedSteps is not None:
-        update["completedSteps"] = list(
-            set(data.completedSteps + onboarding.completedSteps)
-        )
+        merged_steps = set(data.completedSteps + onboarding.completedSteps)
+        update["completedSteps"] = list(merged_steps)
         for step in (
             OnboardingStep.AGENT_NEW_RUN,
             OnboardingStep.MARKETPLACE_VISIT,
@@ -96,7 +114,7 @@ async def update_user_onboarding(user_id: str, data: UserOnboardingUpdate):
             OnboardingStep.RUN_14_DAYS,
             OnboardingStep.RUN_AGENTS_100,
         ):
-            if step in data.completedSteps:
+            if step in merged_steps:
                 await reward_user(user_id, step, onboarding)
     if data.walletShown:
         update["walletShown"] = data.walletShown
@@ -114,7 +132,7 @@ async def update_user_onboarding(user_id: str, data: UserOnboardingUpdate):
         update["agentInput"] = SafeJson(data.agentInput)
     if data.onboardingAgentExecutionId is not None:
         update["onboardingAgentExecutionId"] = data.onboardingAgentExecutionId
-    if data.agentRuns is not None and data.agentRuns > onboarding.agentRuns:
+    if data.agentRuns is not None:
         update["agentRuns"] = data.agentRuns
     if data.lastRunAt is not None:
         update["lastRunAt"] = data.lastRunAt
@@ -174,7 +192,6 @@ async def reward_user(user_id: str, step: OnboardingStep, onboarding: UserOnboar
     await UserOnboarding.prisma().update(
         where={"userId": user_id},
         data={
-            "completedSteps": list(set(onboarding.completedSteps + [step])),
             "rewardedFor": onboarding.rewardedFor,
         },
     )
